@@ -55,8 +55,12 @@ def _polyline_points(values, x0, w, y0, h, ymin, ymax):
     return pts
 
 
-def _draw_panel(values_by_series, width, height, title=None):
-    """Render one coordinate panel; returns an SVG <g> snippet string."""
+def _draw_panel(values_by_series, width, height, title=None, highlight_idx=None):
+    """Render one coordinate panel; returns an SVG <g> snippet string.
+
+    ``highlight_idx`` (0-based abscissa index) draws a dashed vertical line
+    marking the abscissa the quiz question asks about.
+    """
     pad_l, pad_r, pad_t, pad_b = 34, 12, 22, 26
     x0, y0 = pad_l, pad_t
     w = width - pad_l - pad_r
@@ -106,6 +110,18 @@ def _draw_panel(values_by_series, width, height, title=None):
         parts.append(
             f'<text x="{gx:.1f}" y="{y0 + h + 16}" text-anchor="middle" '
             f'font-size="10" fill="#000">{i + 1}</text>'
+        )
+
+    if highlight_idx is not None and 0 <= highlight_idx < n:
+        hx = x0 + w * highlight_idx / (n - 1)
+        parts.append(
+            f'<line x1="{hx:.1f}" y1="{y0}" x2="{hx:.1f}" y2="{y0 + h}" '
+            f'stroke="#000" stroke-width="1.1" stroke-dasharray="6,4"/>'
+        )
+        parts.append(
+            f'<text x="{hx:.1f}" y="{y0 + 13}" text-anchor="middle" '
+            f'font-size="11" font-weight="bold" fill="#000">'
+            f'第{highlight_idx + 1}点</text>'
         )
 
     for sid, (name, style, marker, values) in values_by_series.items():
@@ -213,3 +229,38 @@ def render_chart_svg(chart_name, rows, proof, n_points, width=760):
     # Set the real height now that all panels are known.
     return svg.replace('viewBox="0 0 760 1000" height="1000"',
                        f'viewBox="0 0 {width} {total_h}" height="{total_h}"')
+
+
+def render_quiz_svg(payload, width=760):
+    """Render the frozen quiz snapshot: legend + main panel only.
+
+    ``payload`` is the publication snapshot built when the TA published the
+    question; it carries the main-panel rows (name/style/marker/y-values),
+    so the student's view never changes after publication — across edits,
+    re-proofs, question swaps and service restarts alike.
+    """
+    rows = payload["rows"]
+    values_by_series = {
+        row["series_id"]: (row["name"], row["style"], row["marker"],
+                           row["y_values"])
+        for row in rows
+    }
+    legend_items = [(row["name"], row["style"], row["marker"]) for row in rows]
+    legend_g, legend_h = _legend_svg(legend_items, width)
+
+    panel_h = 300
+    total_h = legend_h + 6 + panel_h
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" '
+        f'viewBox="0 0 {width} {total_h}" height="{total_h}" role="img">',
+        f'<g transform="translate(0,0)">{legend_g}</g>',
+        f'<g transform="translate(0,{legend_h + 6})">',
+        _draw_panel(
+            values_by_series, width, panel_h,
+            title=f"{payload['chart_name']}（合绘主图）",
+            highlight_idx=payload["x_index"] - 1,
+        ),
+        "</g>",
+        "</svg>",
+    ]
+    return "".join(parts)

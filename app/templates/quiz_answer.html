@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}作答 · 在线读图题{% endblock %}
+{% block content %}
+<h2>在线读图题{% if quiz.title %}（{{ quiz.title }}）{% endif %}</h2>
+<p class="small">
+  学号：<strong>{{ claim.student_id }}</strong> · 领题时间 {{ claim.claimed_at }}
+  {% if submission %} · 首次交卷 {{ submission.submitted_at }}{% endif %}
+</p>
+
+<div class="sheet">
+  {{ svg | safe }}
+  <p style="margin-top:10px">
+    <strong>题目：</strong>上图「{{ pub.payload.chart_name }}」合绘主图中，
+    在第 <strong>{{ pub.payload.x_index }}</strong> 个横点（图中竖虚线）处，
+    两条线的纵值谁更高？
+  </p>
+
+  {% if submission %}
+  <div class="flash ok">
+    已交卷：你的选择是「{{ labels[submission.choice] }}」，判分：
+    <strong>{{ '答对 ✓' if submission.correct else '答错 ✗' }}</strong>。
+    只记首次有效提交，重交不改分。
+  </div>
+  {% else %}
+  <form method="post"
+        action="{{ url_for('main.quiz_submit', token=quiz.token, claim_id=claim.id) }}">
+    <p style="margin:8px 0">
+      <label style="margin-right:18px">
+        <input type="radio" name="choice" value="a" required> {{ labels['a'] }}
+      </label>
+      <label style="margin-right:18px">
+        <input type="radio" name="choice" value="b"> {{ labels['b'] }}
+      </label>
+      <label>
+        <input type="radio" name="choice" value="equal"> {{ labels['equal'] }}
+      </label>
+    </p>
+    <button type="submit">交卷</button>
+    <span class="muted">按该横点的原整数纵值判分；只记首次有效提交。</span>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

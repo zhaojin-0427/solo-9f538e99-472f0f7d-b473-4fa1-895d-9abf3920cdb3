@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}领题 · 在线读图题{% endblock %}
+{% block content %}
+<h2>在线读图题{% if quiz.title %}（{{ quiz.title }}）{% endif %}</h2>
+<p class="muted">讲义：{{ m.name }}</p>
+
+{% if not published %}
+<div class="flash">助教还没有发布题目；可以先填学号领题，发布后再刷新本页重试。</div>
+{% endif %}
+
+<form method="post" action="{{ url_for('main.quiz_claim', token=quiz.token) }}">
+  <p>
+    <label>学号 <input type="text" name="student_id" required maxlength="64"
+                       placeholder="例如 20240101"></label>
+    <button type="submit">领题</button>
+  </p>
+  <p class="muted">
+    凭学号领题：同一学号只领一次，之后无论何时、从几个页面进入，拿到的都是同一份题；
+    助教换题不影响已领的题。
+  </p>
+</form>
+{% endblock %}

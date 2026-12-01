@@ -143,4 +143,103 @@
   </div>
 {% endfor %}
 {% endif %}
+
+<!-- 在线读图题 -->
+<h3>⑤ 在线读图题（学生凭学号在链接上领题作答）</h3>
+{% if not approved %}
+<p class="muted">还没有已签样的图：先在上方校样并签样，才能从签样主图出题。</p>
+{% endif %}
+<form method="post" action="{{ url_for('main.create_quiz', manuscript_id=m.id) }}">
+  <input type="text" name="title" placeholder="链接备注（可选），如：第 3 讲第 1 次">
+  <button type="submit">新建答题链接</button>
+</form>
+
+{% for view in quiz_views %}
+  {% set quiz = view.quiz %}
+  <div class="sheet">
+    <h3 style="margin-top:4px">链接 #{{ quiz.id }}{% if quiz.title %}（{{ quiz.title }}）{% endif %}
+      {% if view.current %}<span class="tag signed">已出题</span>
+      {% else %}<span class="tag">未出题</span>{% endif %}
+    </h3>
+    <p class="small">学生链接：<code>{{ view.url }}</code>
+      <span class="muted">（换题后链接不变，直接重发此地址即可）</span></p>
+
+    {% if view.current %}
+      {% set cur = view.current.payload %}
+      <p class="small">当前题：图「{{ cur.chart_name }}」第 {{ cur.x_index }} 个横点，
+        线「{{ cur.series_a.name }}」对「{{ cur.series_b.name }}」；
+        原整数纵值 {{ cur.y_a }} : {{ cur.y_b }}，标准答案
+        {% if cur.correct == 'a' %}「{{ cur.series_a.name }}」更高
+        {% elif cur.correct == 'b' %}「{{ cur.series_b.name }}」更高
+        {% else %}两线等高{% endif %}
+        <span class="muted">（{{ view.current.created_at }} 发布）</span>
+      </p>
+    {% endif %}
+
+    {% if approved %}
+    <form method="post" action="{{ url_for('main.publish_quiz', quiz_id=quiz.id) }}">
+      <p style="margin:6px 0">
+        <label>已签样图
+          <select name="chart_id">
+            {% for chart in charts if chart.id in approved %}
+            <option value="{{ chart.id }}">{{ chart.name }}
+              （主图线：{{ main_panel[chart.id] | join('、') if main_panel[chart.id] else '无' }}）</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>线甲
+          <select name="series_a">
+            {% for s in series %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}
+          </select>
+        </label>
+        <label>线乙
+          <select name="series_b">
+            {% for s in series %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}
+          </select>
+        </label>
+        <label>横点
+          <input type="number" name="x_index" min="1" max="{{ m.n_points }}"
+                 value="1" required style="width:64px;min-width:64px">
+        </label>
+        <button type="submit">{{ '换题（链接不变）' if view.current else '发布题目' }}</button>
+      </p>
+      <p class="muted" style="margin:4px 0">
+        两条线须为所选图主图（合绘）中的不同线；换题期间学生照常领题、交卷，
+        已领题学生仍按原图原题作答，未领题的学生拿到新题。
+      </p>
+    </form>
+    {% endif %}
+
+    {% if view.stats %}
+    <table>
+      <thead>
+        <tr>
+          <th>发布时间</th><th>题目（A 对 B）</th><th>领题人数</th><th>交卷人数</th>
+          <th>选「A 更高」</th><th>选「B 更高」</th><th>选「等高」</th><th>答对人数</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for st in view.stats %}
+        {% set p = st.publication.payload %}
+        <tr>
+          <td class="small">{{ st.publication.created_at }}
+            {% if st.publication.is_current %}<span class="tag signed">当前</span>{% endif %}
+          </td>
+          <td class="small">图「{{ p.chart_name }}」第 {{ p.x_index }} 点：
+            {{ p.series_a.name }}(A) vs {{ p.series_b.name }}(B)</td>
+          <td>{{ st.claims }}</td>
+          <td>{{ st.submissions }}</td>
+          <td>{{ st.counts['a'] }}</td>
+          <td>{{ st.counts['b'] }}</td>
+          <td>{{ st.counts['equal'] }}</td>
+          <td>{{ st.correct }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+{% else %}
+  <p class="muted">还没有答题链接。</p>
+{% endfor %}
 {% endblock %}

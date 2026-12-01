@@ -68,7 +68,49 @@ CREATE TABLE IF NOT EXISTS chart_freeze (
     signed_at   TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (chart_id, series_id)
 );
+
+-- 在线读图题：一条 quiz 对应一个稳定的学生链接，换题只追加 publication。
+CREATE TABLE IF NOT EXISTS quiz (
+    id             INTEGER PRIMARY KEY,
+    manuscript_id  INTEGER NOT NULL REFERENCES manuscript(id) ON DELETE CASCADE,
+    token          TEXT NOT NULL UNIQUE,
+    title          TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 每次发布/换题一行；payload 冻结题目快照（主图各线数据、横点、标准答案），
+-- 之后改图、重新校样或服务重启都不影响已发布的题目。
+CREATE TABLE IF NOT EXISTS quiz_publication (
+    id          INTEGER PRIMARY KEY,
+    quiz_id     INTEGER NOT NULL REFERENCES quiz(id) ON DELETE CASCADE,
+    is_current  INTEGER NOT NULL DEFAULT 0,
+    payload     TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 一个学号在一条链接上只领一次题（UNIQUE + INSERT OR IGNORE 原子领题），
+-- 领题时记下当时的 publication，之后换题不影响已领的学生。
+CREATE TABLE IF NOT EXISTS quiz_claim (
+    id             INTEGER PRIMARY KEY,
+    quiz_id        INTEGER NOT NULL REFERENCES quiz(id) ON DELETE CASCADE,
+    student_id     TEXT NOT NULL,
+    publication_id INTEGER NOT NULL REFERENCES quiz_publication(id) ON DELETE CASCADE,
+    claimed_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(quiz_id, student_id)
+);
+
+-- 只记首次有效提交：UNIQUE(claim_id) + INSERT OR IGNORE，重交返回原判分。
+CREATE TABLE IF NOT EXISTS quiz_submission (
+    id           INTEGER PRIMARY KEY,
+    claim_id     INTEGER NOT NULL REFERENCES quiz_claim(id) ON DELETE CASCADE,
+    choice       TEXT NOT NULL,
+    correct      INTEGER NOT NULL,
+    submitted_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(claim_id)
+);
 """
+
+QUIZ_CHOICES = ("a", "b", "equal")
 
 
 _DEFAULT_PATH = None
@@ -93,22 +135,34 @@ def init_db(path=None):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     with sqlite3.connect(path) as conn:
-        # An existing zero-byte file is not a valid SQLite database; create
-        # the schema from scratch instead of failing on "no such table".
-        already = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='manuscript'"
-        ).fetchone()
-        if not already:
-            conn.executescript(SCHEMA)
+        # CREATE TABLE IF NOT EXISTS is idempotent: running the schema on every
+        # startup both initialises a fresh (possibly zero-byte) file and adds
+        # newly introduced tables to databases created by older versions.
+        conn.executescript(SCHEMA)
         conn.commit()
 
 
 @contextmanager
-def get_conn(path=None):
+def get_conn(path=None, immediate=False):
+    """Open a connection; commit on success, roll back on error.
+
+    ``immediate=True`` starts the transaction with BEGIN IMMEDIATE, taking the
+    write lock up front. Use it for read-then-write request handlers (claim,
+    submit, publish): otherwise two concurrent deferred transactions can each
+    hold a read lock and then deadlock upgrading to the write lock, until one
+    of them fails with "database is locked" after the busy timeout.
+    """
     path = path or db_path()
-    conn = sqlite3.connect(path)
+    # Generous busy timeout: with several gunicorn workers a writer briefly
+    # holds the SQLite write lock, and concurrent claims/submissions should
+    # wait for it instead of failing with "database is locked".
+    conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    if immediate:
+        conn.isolation_level = None  # manual transaction control
+        conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
         conn.commit()
@@ -282,3 +336,163 @@ def write_freeze(conn, chart_id, proof_id, styles, extracted):
                VALUES (?, ?, ?, ?, ?)""",
             (chart_id, sid, proof_id, 1 if sid in extracted else 0, style),
         )
+
+
+# ---------- quiz queries ----------
+
+def create_quiz(conn, manuscript_id, token, title=""):
+    cur = conn.execute(
+        "INSERT INTO quiz (manuscript_id, token, title) VALUES (?, ?, ?)",
+        (manuscript_id, token, title),
+    )
+    return cur.lastrowid
+
+
+def get_quiz(conn, quiz_id):
+    return conn.execute(
+        "SELECT * FROM quiz WHERE id = ?", (quiz_id,)
+    ).fetchone()
+
+
+def get_quiz_by_token(conn, token):
+    return conn.execute(
+        "SELECT * FROM quiz WHERE token = ?", (token,)
+    ).fetchone()
+
+
+def list_quizzes(conn, manuscript_id):
+    return conn.execute(
+        "SELECT * FROM quiz WHERE manuscript_id = ? ORDER BY id",
+        (manuscript_id,),
+    ).fetchall()
+
+
+def save_publication(conn, quiz_id, payload):
+    """Publish a new question on a quiz link; supersedes the current one.
+
+    Old publications are kept: claims already handed out still point at them,
+    so students who claimed earlier keep answering the original question.
+    """
+    conn.execute(
+        "UPDATE quiz_publication SET is_current = 0 WHERE quiz_id = ?",
+        (quiz_id,),
+    )
+    cur = conn.execute(
+        "INSERT INTO quiz_publication (quiz_id, is_current, payload) "
+        "VALUES (?, 1, ?)",
+        (quiz_id, json.dumps(payload, ensure_ascii=False)),
+    )
+    return cur.lastrowid
+
+
+def _publication_from_row(row):
+    if row is None:
+        return None
+    return {
+        "id": row["id"],
+        "quiz_id": row["quiz_id"],
+        "is_current": bool(row["is_current"]),
+        "created_at": row["created_at"],
+        "payload": json.loads(row["payload"]),
+    }
+
+
+def get_publication(conn, publication_id):
+    return _publication_from_row(conn.execute(
+        "SELECT * FROM quiz_publication WHERE id = ?", (publication_id,)
+    ).fetchone())
+
+
+def current_publication(conn, quiz_id):
+    return _publication_from_row(conn.execute(
+        "SELECT * FROM quiz_publication WHERE quiz_id = ? AND is_current = 1",
+        (quiz_id,),
+    ).fetchone())
+
+
+def list_publications(conn, quiz_id):
+    rows = conn.execute(
+        "SELECT * FROM quiz_publication WHERE quiz_id = ? ORDER BY id DESC",
+        (quiz_id,),
+    ).fetchall()
+    return [_publication_from_row(row) for row in rows]
+
+
+def claim_for_student(conn, quiz_id, student_id):
+    """Atomic get-or-create of the claim for (quiz, student).
+
+    The INSERT ... SELECT takes the currently published question in the same
+    statement, and UNIQUE(quiz_id, student_id) makes concurrent claims from
+    two pages collapse onto one row: both then read back the same publication.
+    Returns the claim row, or None if nothing has been published yet.
+    """
+    conn.execute(
+        """INSERT OR IGNORE INTO quiz_claim (quiz_id, student_id, publication_id)
+           SELECT ?, ?, id FROM quiz_publication
+           WHERE quiz_id = ? AND is_current = 1""",
+        (quiz_id, student_id, quiz_id),
+    )
+    return conn.execute(
+        "SELECT * FROM quiz_claim WHERE quiz_id = ? AND student_id = ?",
+        (quiz_id, student_id),
+    ).fetchone()
+
+
+def get_claim(conn, claim_id):
+    return conn.execute(
+        "SELECT * FROM quiz_claim WHERE id = ?", (claim_id,)
+    ).fetchone()
+
+
+def record_submission(conn, claim_id, choice, correct):
+    """Store the first valid submission; later ones are ignored.
+
+    Returns the stored submission row (the original one on resubmission).
+    """
+    conn.execute(
+        """INSERT OR IGNORE INTO quiz_submission (claim_id, choice, correct)
+           VALUES (?, ?, ?)""",
+        (claim_id, choice, 1 if correct else 0),
+    )
+    return conn.execute(
+        "SELECT * FROM quiz_submission WHERE claim_id = ?", (claim_id,)
+    ).fetchone()
+
+
+def get_submission(conn, claim_id):
+    return conn.execute(
+        "SELECT * FROM quiz_submission WHERE claim_id = ?", (claim_id,)
+    ).fetchone()
+
+
+def publication_stats(conn, quiz_id):
+    """Per-publication tallies for the TA: claims and per-choice counts."""
+    stats = []
+    for pub in list_publications(conn, quiz_id):
+        claims = conn.execute(
+            "SELECT COUNT(*) AS c FROM quiz_claim WHERE publication_id = ?",
+            (pub["id"],),
+        ).fetchone()["c"]
+        counts = {choice: 0 for choice in QUIZ_CHOICES}
+        for row in conn.execute(
+            """SELECT s.choice AS choice, COUNT(*) AS c
+               FROM quiz_submission s
+               JOIN quiz_claim cl ON cl.id = s.claim_id
+               WHERE cl.publication_id = ? GROUP BY s.choice""",
+            (pub["id"],),
+        ).fetchall():
+            counts[row["choice"]] = row["c"]
+        correct = conn.execute(
+            """SELECT COUNT(*) AS c FROM quiz_submission s
+               JOIN quiz_claim cl ON cl.id = s.claim_id
+               WHERE cl.publication_id = ? AND s.correct = 1""",
+            (pub["id"],),
+        ).fetchone()["c"]
+        stats.append({
+            "publication": pub,
+            "claims": claims,
+            "submissions": sum(counts.values()),
+            "counts": counts,
+            "correct": correct,
+        })
+    return stats
